@@ -22,6 +22,7 @@ local Settings = {
     ParryRotation = 180,
     CounterEnabled = false,
     CounterTrigger = "M1", -- Opponent attack that triggers our M2.
+    CounterDelay = 1.0, -- Wait one second after detection so Auto Parry can resolve first.
     CounterAttemptGap = 0.40,
     Cooldown = 0.18,
     PerfectBlockWindow = 0.125,
@@ -34,6 +35,9 @@ local Connections = {}
 local CharacterConnections = {}
 local LastParry = 0
 local LastCounterAttempt = 0
+local CounterQueueSerial = 0
+local CounterSessionToken = 0
+local PendingCounterByAttacker = setmetatable({}, { __mode = "k" })
 local CachedM2Controller = nil
 local CachedM2CombatType = nil
 local CounterControllerWarned = false
@@ -291,6 +295,46 @@ local function performAutoCounter(attacker, incomingType)
     else
         warn("[ALEMANHA HUB] Native M2 counter call failed: " .. tostring(err))
     end
+end
+
+-- Delay the native M2 request until one second after attack detection.
+-- A pending entry per attacker prevents the M1Windup event and animation fallback
+-- from scheduling duplicate counters for the same incoming action.
+local function queueAutoCounter(attacker, incomingType)
+    if not Settings.CounterEnabled
+        or Settings.CounterTrigger ~= incomingType
+        or not isValidTarget(attacker) then
+        return
+    end
+
+    if PendingCounterByAttacker[attacker] ~= nil then
+        return
+    end
+
+    CounterQueueSerial = CounterQueueSerial + 1
+    local queueId = CounterQueueSerial
+    local sessionToken = CounterSessionToken
+    PendingCounterByAttacker[attacker] = queueId
+
+    log("Auto Counter queued:", incomingType, "from", attacker.Name,
+        "| delay:", Settings.CounterDelay, "s")
+
+    task.delay(Settings.CounterDelay, function()
+        if PendingCounterByAttacker[attacker] ~= queueId then
+            return
+        end
+        PendingCounterByAttacker[attacker] = nil
+
+        -- Turning Counter off or changing its trigger cancels pending requests.
+        if CounterSessionToken ~= sessionToken
+            or not Settings.CounterEnabled
+            or Settings.CounterTrigger ~= incomingType
+            or not isValidTarget(attacker) then
+            return
+        end
+
+        performAutoCounter(attacker, incomingType)
+    end)
 end
 
 local function getOneWayPing()
@@ -833,7 +877,7 @@ local function handleM1Track(character, track)
         end
 
         if Settings.CounterEnabled then
-            performAutoCounter(character, "M1")
+            queueAutoCounter(character, "M1")
         end
 
         if Settings.Enabled then
@@ -860,7 +904,7 @@ local function handleM2Track(character, track)
     SeenTracks[track] = true
 
     if Settings.CounterEnabled then
-        performAutoCounter(character, "M2")
+        queueAutoCounter(character, "M2")
     end
 
     if Settings.Enabled then
@@ -933,7 +977,7 @@ local function connectM1Windup()
         LastPrimarySignal[attacker] = os.clock()
 
         if Settings.CounterEnabled then
-            performAutoCounter(attacker, "M1")
+            queueAutoCounter(attacker, "M1")
         end
 
         if Settings.Enabled then
@@ -1711,7 +1755,12 @@ local function updateCounterToggle()
 end
 
 local function setCounterEnabled(enabled)
-    Settings.CounterEnabled = enabled == true
+    local nextEnabled = enabled == true
+    if Settings.CounterEnabled and not nextEnabled then
+        CounterSessionToken = CounterSessionToken + 1
+        table.clear(PendingCounterByAttacker)
+    end
+    Settings.CounterEnabled = nextEnabled
     updateCounterToggle()
     log("Auto Counter:", Settings.CounterEnabled and "ON" or "OFF", "| trigger:", Settings.CounterTrigger)
 end
@@ -1719,6 +1768,10 @@ end
 local function setCounterTrigger(trigger)
     if trigger ~= "M1" and trigger ~= "M2" then
         return
+    end
+    if Settings.CounterTrigger ~= trigger then
+        CounterSessionToken = CounterSessionToken + 1
+        table.clear(PendingCounterByAttacker)
     end
     Settings.CounterTrigger = trigger
     updateCounterModeButtons()
@@ -2010,6 +2063,8 @@ end))
 ENV.ALEMANHA_HUB_CLEANUP = function()
     Settings.Enabled = false
     Settings.CounterEnabled = false
+    CounterSessionToken = CounterSessionToken + 1
+    table.clear(PendingCounterByAttacker)
     EnableToken = EnableToken + 1
 
     if AutoBlockOwned and type(Block) == "table" then
